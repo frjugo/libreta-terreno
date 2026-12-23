@@ -492,9 +492,9 @@ function reducir(file, max = 2000) {
 }
 function elegirFoto() {
   return new Promise(res => {
-    const inp = h("input", { type: "file", accept: "image/*" });
-    inp.onchange = () => res(inp.files && inp.files[0] ? inp.files[0] : null);
-    inp.click();
+    const inp = h("input", { type: "file", accept: "image/*", style: "position:fixed;left:-100px;width:1px;height:1px;opacity:0" });
+    inp.onchange = () => { res(inp.files && inp.files[0] ? inp.files[0] : null); inp.remove(); };
+    document.body.append(inp); inp.click();
   });
 }
 async function agregarFoto(ve, meta) {
@@ -1071,7 +1071,7 @@ function rellenarBase(cc, te, eq) {
    el teléfono, y los datos van y vuelven entre las dos libretas en un paquete .zip
    (paquete.json con campo y visita, fotos/<id>.jpg, planos/<n>.pdf). */
 const PWA = !!window.LIBRETA_PWA;
-const URL_SIN_SENAL = "";
+const URL_SIN_SENAL = "https://frjugo.github.io/libreta-terreno/";
 const MIME = { zip: "application/zip", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", json: "application/json" };
 /* guardar un archivo sin la capacidad downloads: hoja con un botón (compartir necesita un toque nuevo) */
 const dlLocal = {
@@ -1199,32 +1199,50 @@ async function init() {
   else {
     sel.value = "";
     $("#main").replaceChildren(h("div", { class: "empty" }, PWA
-      ? "No hay campos en este teléfono. Con señal, abre la Libreta en Claude, elige el campo y en Planilla toca «Llevar a la libreta sin señal»; guarda el archivo y aquí elige «Cargar campo desde archivo…»."
+      ? "No hay campos en este teléfono. Con señal, abre la Libreta en Claude, elige el campo y en Planilla toca «Llevar a la libreta sin señal»; guarda el archivo y aquí toca «Elegir archivo»."
       : "No hay campos cargados. Pídele a Claude que cargue el campo en la libreta, o créalo aquí con las memorias en PDF.",
-      h("div", { class: "row", style: "justify-content:center;margin-top:12px" }, h("button", { class: "btn", type: "button", onclick: () => { sel.value = "__pdf"; vNuevoCampo(); } }, "Campo nuevo desde memorias PDF"))));
+      h("div", { class: "row", style: "justify-content:center;margin-top:12px" }, h("button", { class: PWA ? "btn sec" : "btn", type: "button", onclick: () => { sel.value = "__pdf"; vNuevoCampo(); } }, "Campo nuevo desde memorias PDF"))));
+    if (PWA) $("#main").prepend(tarjetaCargar());
   }
 }
+/* En el iPhone el selector de archivos solo se abre con un toque directo sobre el control (desde la
+   lista de campos, input.click() no hace nada): se muestra una tarjeta con un botón que es la
+   etiqueta de un input de archivo real, en la página. */
+function botonArchivo(texto, alElegir) {
+  const inp = h("input", { type: "file", style: "position:absolute;width:1px;height:1px;opacity:0;overflow:hidden" });
+  inp.onchange = () => { const f = inp.files && inp.files[0]; inp.value = ""; if (f) alElegir(f); };
+  return h("label", { class: "btn", style: "position:relative;display:inline-block" }, texto, inp);
+}
+function tarjetaCargar() {
+  const msg = h("div", { class: "alerts" });
+  return h("div", { class: "card" }, h("h2", {}, "Cargar campo o mediciones"),
+    h("div", { class: "muted", style: "margin-bottom:10px" }, PWA
+      ? "Elige el .zip que guardaste desde la Libreta en Claude («Llevar a la libreta sin señal»)."
+      : "Elige el .zip que exportaste desde la libreta sin señal («Exportar para subir»), o un campo .app.json."),
+    h("div", { class: "row" }, botonArchivo("Elegir archivo", f => cargarArchivo(f, msg)),
+      APP.campo ? h("button", { class: "btn sec", type: "button", onclick: () => render() }, "Cancelar") : null), msg);
+}
 function pedirArchivo() {
-  const inp = h("input", { type: "file", accept: ".json,.zip,application/json,application/zip" });
-  inp.onchange = async () => {
-    const f = inp.files[0]; if (!f) return;
-    try {
-      let zip = null, c;
-      if (/\.zip$/i.test(f.name) || f.type === "application/zip") {
-        zip = await JSZip.loadAsync(await f.arrayBuffer());
-        const pj = zip.file("paquete.json"); if (!pj) throw new Error("formato");
-        c = JSON.parse(await pj.async("string"));
-      } else c = JSON.parse(await f.text());
-      if (c && c.tipo === "libreta-paquete") { await importarPaquete(c, zip); return; }
-      if (!campoValido(c)) throw new Error("formato");
-      await guardarCampo(c);
-      agregarAlSelector(c); abrirCampo(c.id);
-    } catch {
-      $("#main").prepend(h("div", { class: "al alerta" }, h("i", {}, "Error"), "Ese archivo no es un campo para la libreta. Usa el paquete .zip de «Llevar a la libreta sin señal» o «Exportar para subir», o el que termina en .app.json (lo genera Claude junto a campo.json), no campo.json."));
-      $("#campoSel").value = APP.campo ? APP.campo.id : "";
-    }
-  };
-  inp.click();
+  $("#campoSel").value = APP.campo ? APP.campo.id : "";
+  $("#main").replaceChildren(tarjetaCargar());
+  window.scrollTo(0, 0);
+}
+async function cargarArchivo(f, msg) {
+  pintarAlertas(msg, [A("info", `Leyendo ${f.name}…`)]);
+  try {
+    let zip = null, c;
+    if (/\.zip$/i.test(f.name) || /zip/.test(f.type)) {
+      zip = await JSZip.loadAsync(await f.arrayBuffer());
+      const pj = zip.file("paquete.json"); if (!pj) throw new Error("formato");
+      c = JSON.parse(await pj.async("string"));
+    } else c = JSON.parse(await f.text());
+    if (c && c.tipo === "libreta-paquete") { await importarPaquete(c, zip); return; }
+    if (!campoValido(c)) throw new Error("formato");
+    await guardarCampo(c);
+    agregarAlSelector(c); abrirCampo(c.id);
+  } catch {
+    pintarAlertas(msg, [A("alerta", "Ese archivo no es un campo para la libreta. Usa el paquete .zip de «Llevar a la libreta sin señal» o «Exportar para subir», o el que termina en .app.json (lo genera Claude junto a campo.json), no campo.json.")]);
+  }
 }
 async function abrirCampo(id) {
   let c = APP.campos[id];
