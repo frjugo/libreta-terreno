@@ -311,6 +311,75 @@ function curvaInfo(eq, ve) {
   return { puntos: c.map(p => [p[0] * k, p[1]]).sort((a, b) => a[0] - b[0]), fuente: fuente + (k > 1 ? ` · ${k} iguales en paralelo` : "") };
 }
 const curvaDe = (eq, ve) => curvaInfo(eq, ve).puntos;
+/* caudal de una curva a una altura dada (la curva baja con el caudal) */
+function qEn(c, hh) {
+  if (!c || c.length < 2) return null;
+  if (hh >= c[0][1]) return c[0][0];
+  for (let i = 1; i < c.length; i++) if (hh >= c[i][1]) { const [q0, h0] = c[i - 1], [q1, h1] = c[i]; return h0 > h1 ? q0 + (q1 - q0) * (h0 - hh) / (h0 - h1) : q0; }
+  return null;
+}
+/* Presión después de cada bomba (FJ, 29-12-2026): cada bomba se compara con su propia curva.
+   En serie, la altura de una bomba = su salida - lo que le llega (la salida de la bomba anterior que
+   opera, la succión para la primera, o la salida de filtros si los filtros están justo antes); todas
+   llevan el caudal del sector. En paralelo, altura = salida - succión; con bombas iguales cada una
+   lleva Q/n, si son distintas el caudal de cada una sale de su curva y la suma se compara con el medido.
+   Una bomba sin presión anotada se toma como apagada en ese sector. */
+const FILTROS_POS = [["fin", "Después de la última bomba"], ["0", "Antes de la bomba 1"], ["1", "Entre la bomba 1 y la 2"], ["2", "Entre la bomba 2 y la 3"]];
+const nomBomba = (ve, i) => { const b = ve.bombas[i] || {}; return `Bomba ${i + 1}` + (b.modelo ? ` (${[b.modelo, num(b.rodete) ? "Ø" + num(b.rodete) : null].filter(Boolean).join(" ")})` : ""); };
+function bombasSector(ve, m) {
+  const pb = m.pb || {}, ops = (ve.bombas || []).map((_, i) => i).filter(i => pb[i] != null);
+  if (!ops.length) return null;
+  const succ = num(ve.succion) ?? 0, serie = ve.disposicion !== "paralelo", fpos = ve.filtros_pos || "fin";
+  const res = [];
+  let prev = succ, pi = -1;
+  for (const i of ops) {
+    let entra = succ;
+    if (serie) { entra = fpos !== "fin" && pi < +fpos && +fpos <= i && m.hf_s != null ? m.hf_s : prev; prev = pb[i]; pi = i; }
+    const cc = curvaCatalogo(ve.bombas[i]);
+    res.push({ i, entra, sale: pb[i], hm: pb[i] - entra, curva: cc, q: serie ? m.q : null });
+  }
+  if (!serie && m.q != null) {
+    const iguales = res.every(r => r.curva && ve.bombas[r.i].modelo === ve.bombas[res[0].i].modelo && num(ve.bombas[r.i].rodete) === num(ve.bombas[res[0].i].rodete));
+    for (const r of res) r.q = iguales ? m.q / res.length : r.curva ? qEn(r.curva.puntos, r.hm) : null;
+    const qs = res.map(r => r.q);
+    if (!iguales && qs.every(x => x != null)) res.sumaQ = qs.reduce((a, b) => a + b, 0);
+    res.iguales = iguales;
+  }
+  for (const r of res) {
+    r.hc = r.curva && r.q != null ? hEn(r.curva.puntos, r.q) : null;
+    r.d = r.hc == null ? null : r.hm - r.hc;
+    r.st = r.hm < 0 ? "alerta" : r.d == null ? "aviso" : r.d < -BAJO_ALERTA ? "alerta" : r.d < -BAJO_AVISO || r.d > 4 ? "aviso" : "ok";
+  }
+  res.serie = serie;
+  return res;
+}
+function alertasPorBomba(ve, m, res) {
+  const out = [];
+  for (const r of res) {
+    const n = nomBomba(ve, r.i);
+    if (r.hm < 0) { out.push(A("alerta", `${n}: su salida (${fmt(r.sale)} m) es menor que lo que le llega (${fmt(r.entra)} m). Revisar manómetros o si está apagada.`)); continue; }
+    if (!r.curva) { out.push(A("aviso", `${n}: sin curva; completa marca, modelo y rodete (catálogo Vogt).`)); continue; }
+    if (m.q == null) continue;
+    if (r.q == null || r.hc == null) {
+      out.push(A("aviso", res.serie || res.iguales ? `${n}: caudal fuera del rango de su curva.` : `${n}: altura ${fmt(r.hm)} m sobre su curva: no estaría entregando caudal (¿válvula de retención o bomba trabada?).`));
+      continue;
+    }
+    const det = `altura ${fmt(r.hm)} m (sale ${fmt(r.sale)}, le llegan ${fmt(r.entra)}) a ${fmt(r.q)} m³/h; curva ${fmt(r.hc)} m`;
+    if (r.d < -BAJO_ALERTA) out.push(A("alerta", `${n}: ${fmt(-r.d)} m bajo su curva: ${det}. Revisar rodete, desgaste o succión.`));
+    else if (r.d < -BAJO_AVISO) out.push(A("aviso", `${n}: ${fmt(-r.d)} m bajo su curva, en el límite: ${det}.`));
+    else if (r.d > 4) out.push(A("aviso", `${n}: ${fmt(r.d)} m sobre su curva: ${det}. Succión ahogada alta o manómetro que lee alto.`));
+    else out.push(A("ok", `${n} en su curva (${sgn(r.d)} m): ${det}.`));
+  }
+  if (res.sumaQ != null && m.q) {
+    const d = (res.sumaQ - m.q) / m.q;
+    if (Math.abs(d) > TOL_Q) out.push(A("aviso", `En paralelo, las curvas dan ${fmt(res.sumaQ)} m³/h entre todas (${sgn(d * 100, 0)} % del medido): alguna bomba entrega menos de lo que dice su curva, o el caudalímetro.`));
+  }
+  if (res.serie && (ve.filtros_pos || "fin") === "fin" && m.hf_e != null) {
+    const ult = res[res.length - 1];
+    if (m.hf_e > ult.sale + 2) out.push(A("aviso", `Entrada a filtros (${fmt(m.hf_e)} m) mayor que la salida de la última bomba (${fmt(ult.sale)} m): revisar manómetros.`));
+  }
+  return out;
+}
 /* por qué no hay curva (para el aviso) */
 function faltaCurva(ve) {
   const bs = ((ve && ve.bombas) || []).slice(0, Math.max(1, (ve && ve.serie) || 1));
@@ -344,7 +413,9 @@ function alertasSector(eq, ve, sec) {
     if (Math.abs(d) > 0.30) out.push(A("alerta", `Caudal ${sgn(d * 100, 0)} % respecto del proyectado (${fmt(qp)} m³/h). Revisar válvulas abiertas, fugas o caudalímetro.`));
     else if (Math.abs(d) > TOL_Q) out.push(A("aviso", `Caudal ${sgn(d * 100, 0)} % respecto del proyectado: las entradas de válvulas se recalculan con Hazen-Williams.`));
   }
-  if (m.hf_e != null && m.q != null) {
+  const porB = bombasSector(ve, m);
+  if (porB) out.push(...alertasPorBomba(ve, m, porB));
+  else if (m.hf_e != null && m.q != null) {
     const hc = curvaH(eq, m.q, ve);
     if (!curvaDe(eq, ve).length) out.push(A("aviso", faltaCurva(ve)));
     else if (hc == null) out.push(A("aviso", `Caudal fuera del rango de la curva de la bomba.`));
@@ -410,7 +481,8 @@ function alertasBombas(eq, ve) {
     const tb = f.some(x => x.tipo === "placa_bomba" && x.bomba === i), tm = f.some(x => x.tipo === "placa_motor" && x.bomba === i);
     if (!tb || !tm) out.push(A("aviso", `Bomba ${i + 1}: falta foto de la placa ${!tb && !tm ? "de la bomba y del motor" : !tb ? "de la bomba" : "del motor"}.`));
   });
-  if (!curvaDe(eq, ve).length) out.push(A("aviso", faltaCurva(ve)));
+  const porBomba = (ve.bombas || []).length > 1 && Object.values(ve.sectores || {}).some(m => bombasSector(ve, m));
+  if (!porBomba && !curvaDe(eq, ve).length) out.push(A("aviso", faltaCurva(ve)));
   return out;
 }
 function alertasEquipo(eq, ve) {
@@ -440,6 +512,7 @@ function migrar(v, campo) {
     delete e.bomba;
     e.fotos = e.fotos || []; e.paralelo = e.paralelo || 1; if (e.curva === undefined) e.curva = null;
     e.sectores = e.sectores || {}; e.retro = e.retro || {}; e.bloques = e.bloques || {};
+    e.filtro = e.filtro || { marca: null, modelo: null };
   }
   return v;
 }
@@ -553,6 +626,7 @@ function etiquetaFoto(f) {
   if (f.tipo === "placa_motor") return `Placa motor ${f.bomba + 1}`;
   if (f.tipo === "curva") return "Curva de catálogo";
   if (f.bloque) return `Bloque ${APP.campo ? etqId(eqAct(), f.bloque) : f.bloque}`;
+  if (f.filtro) return "Filtro";
   if (f.sector) return `Sector ${f.sector}`;
   return "General";
 }
@@ -1362,7 +1436,29 @@ function vCaseta(main) {
   main.append(h("div", { class: "sect" }, "Bombas"));
   ve.bombas.forEach((_, i) => main.append(tarjetaBomba(eq, ve, i, main)));
   if (ve.bombas.length < 3) main.append(h("div", { class: "row" }, h("button", { class: "btn sec", type: "button", onclick: () => { const b = {}; for (const k of B_CAMPOS) b[k] = ve.bombas[0] ? ve.bombas[0][k] : null; b.serie = null; ve.bombas.push(b); guardar(); render(); } }, "Agregar bomba")));
-  if (!curvaDe(eq, ve).length) main.append(h("div", { class: "al aviso" }, h("i", {}, "aviso"), faltaCurva(ve)));
+  const multi = ve.bombas.length > 1;
+  if (multi) {
+    const disp = h("select", { id: `e${N}-disp` }, [["serie", "En serie (cada una toma de la anterior)"], ["paralelo", "En paralelo (todas toman del tranque o pozo)"]].map(([v, t]) => h("option", { value: v }, t)));
+    disp.value = ve.disposicion || "serie";
+    disp.onchange = () => { ve.disposicion = disp.value; guardar(); render(); };
+    const fp = h("select", { id: `e${N}-fpos` }, FILTROS_POS.slice(0, ve.bombas.length + 1).map(([v, t]) => h("option", { value: v }, t)));
+    fp.value = ve.filtros_pos || "fin";
+    fp.onchange = () => { ve.filtros_pos = fp.value; guardar(); render(); };
+    main.append(h("div", { class: "card" }, h("h2", {}, "Cómo están conectadas", h("small", {}, "para comparar cada bomba con su curva")),
+      h("div", { class: "grid g4" },
+        h("label", { class: "f", for: disp.id }, "Bombas", disp),
+        (ve.disposicion || "serie") === "serie" ? h("label", { class: "f", for: fp.id }, "Filtros", fp) : null,
+        campoNum(`e${N}-succ`, "Presión en la succión (m)", ve.succion, v => { ve.succion = v; guardar(); refreshBadges(); }, "vacío = 0")),
+      h("div", { class: "muted" }, "En cada sector anota la presión después de cada bomba que esté funcionando; deja en blanco las apagadas.")));
+  } else if (!curvaDe(eq, ve).length) main.append(h("div", { class: "al aviso" }, h("i", {}, "aviso"), faltaCurva(ve)));
+  // filtro
+  const fl = ve.filtro || (ve.filtro = { marca: null, modelo: null });
+  const fgal = galeria(ve, f => f.tipo === "obs" && f.filtro);
+  main.append(h("div", { class: "sect" }, "Filtros"), h("div", { class: "card" }, h("h2", {}, "Filtro"),
+    h("div", { class: "grid g4" },
+      campoTxt(`e${N}-fil-marca`, "Marca", fl.marca, v => { fl.marca = v; guardar(); }),
+      campoTxt(`e${N}-fil-modelo`, "Modelo", fl.modelo, v => { fl.modelo = v; guardar(); })),
+    fgal, h("div", { class: "row" }, botonFoto("Foto del filtro o su placa", ve, { tipo: "obs", filtro: true }, () => fgal.repintar()))));
   main.append(h("div", { class: "sect" }, "Sectores"));
   for (const sec of eq.sectores) {
     const m = ve.sectores[sec.id] || (ve.sectores[sec.id] = {});
@@ -1377,9 +1473,10 @@ function vCaseta(main) {
     const deriv = h("div", { class: "meta" });
     const al = h("div", { class: "alerts" });
     const upd = () => {
-      const hc = curvaH(eq, m.q, ve);
+      const hc = curvaH(eq, m.q, ve), porB = bombasSector(ve, m);
       deriv.replaceChildren(
-        h("span", {}, "Curva ", h("b", {}, hc == null ? "–" : fmt(hc) + " m")),
+        ...(porB ? porB.map(r => h("span", {}, `B${r.i + 1} `, h("b", { style: `color:var(--${r.st === "ok" ? "ok" : r.st === "aviso" ? "warn" : "bad"})` }, `${fmt(r.hm)}/${fmt(r.hc)} m`)))
+          : [h("span", {}, "Curva ", h("b", {}, hc == null ? "–" : fmt(hc) + " m"))]),
         h("span", {}, "Caudal ", h("b", {}, m.q == null ? "–" : fmt(m.q / 3.6) + " l/s")),
         h("span", {}, "Pérdida filtros ", h("b", {}, m.hf_e != null && m.hf_s != null ? fmt(m.hf_e - m.hf_s) + " m" : "–")));
       const list = alertasSector(eq, ve, sec); pintarAlertas(al, list); card.className = "card " + peor(list);
@@ -1393,6 +1490,8 @@ function vCaseta(main) {
         campoNum(`e${N}-s${sec.id}-hfs`, "Salida filtros (m)", m.hf_s, set("hf_s"), "= salida caseta"),
         campoNum(`e${N}-s${sec.id}-q`, "Caudal (m³/h)", m.q, set("q")),
         campoNum(`e${N}-s${sec.id}-a`, "Corriente (A)", m.amp, set("amp"))),
+      ve.bombas.length > 1 ? h("div", { class: "grid g4" }, ve.bombas.map((_, i) => campoNum(`e${N}-s${sec.id}-pb${i}`, `Después bomba ${i + 1} (m)`, (m.pb || {})[i],
+        v => { m.pb = m.pb || {}; if (v == null) delete m.pb[i]; else m.pb[i] = v; guardar(); upd(); refreshBadges(); }, "vacío = apagada"))) : null,
       deriv, al, gal, h("div", { class: "row" }, botonFoto("Agregar foto", ve, { tipo: "obs", sector: sec.id }, () => gal.repintar())));
     upd(); main.append(card);
   }
@@ -1507,27 +1606,27 @@ function vPlano(main) {
     h("div", { class: "muted" }, "Toca un bloque para ir a su válvula. La matriz que sale del plano lleva a la caseta (A1).")));
 }
 
-function graficoCurva(eq, ve, c, meds) {
-  const qs = c.map(p => p[0]).concat(meds.map(m => m.q)), hs = c.map(p => p[1]).concat(meds.map(m => m.hf_e));
+function graficoCurva(c, meds, etiqueta) {
+  const qs = c.map(p => p[0]).concat(meds.map(m => m.q)), hs = c.map(p => p[1]).concat(meds.map(m => m.h));
   const qMax = Math.ceil((Math.max(...qs) + 5) / 10) * 10, hMin = Math.floor((Math.min(...hs) - 8) / 10) * 10, hMax = Math.ceil((Math.max(...hs) + 4) / 10) * 10;
   const W = 640, H = 340, L = 44, R = 16, T = 14, B = 36;
   const X = q => L + q / qMax * (W - L - R), Y = v => T + (hMax - v) / (hMax - hMin) * (H - T - B);
-  const svg = s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Curva H-Q de la bomba con los puntos medidos" });
+  const svg = s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Curva H-Q de ${etiqueta || "la bomba"} con los puntos medidos` });
   for (let v = hMin; v <= hMax; v += 5) { svg.append(s("line", { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: "var(--line)", "stroke-width": v % 10 ? .5 : 1 })); if (v % 10 === 0) svg.append(s("text", { x: L - 6, y: Y(v) + 4, "text-anchor": "end" }, v)); }
   for (let q = 0; q <= qMax; q += 10) svg.append(s("text", { x: X(q), y: H - B + 18, "text-anchor": "middle" }, q));
   svg.append(s("text", { x: W - R, y: H - 4, "text-anchor": "end" }, "Q (m³/h)"), s("text", { x: 4, y: T + 4 }, "H (m)"));
   const band = c.map(p => `${X(p[0])},${Y(p[1])}`).concat(c.slice().reverse().map(p => `${X(p[0])},${Y(p[1] - BAJO_AVISO)}`));
   svg.append(s("polygon", { points: band.join(" "), fill: "var(--accent)", "fill-opacity": .12 }));
   svg.append(s("polyline", { points: c.map(p => `${X(p[0])},${Y(p[1])}`).join(" "), fill: "none", stroke: "var(--accent)", "stroke-width": 2, "stroke-linejoin": "round" }));
-  const tip = h("div", { class: "muted" }, meds.length ? "Toca un punto para ver el detalle." : "Aún no hay sectores con caudal y entrada a filtros medidos.");
+  const tip = h("div", { class: "muted" }, meds.length ? "Toca un punto para ver el detalle." : "Aún no hay sectores medidos.");
   for (const m of meds) {
-    const hc = curvaH(eq, m.q, ve), d = hc == null ? null : m.hf_e - hc;
+    const hc = m.hc, d = hc == null ? null : m.h - hc;
     const st = d == null ? "aviso" : d < -BAJO_ALERTA ? "alerta" : d < -BAJO_AVISO || d > 4 ? "aviso" : "ok";
-    const txt = `Sector ${m.id}: ${fmt(m.q)} m³/h a ${fmt(m.hf_e)} m · curva ${fmt(hc)} m (${sgn(d)} m)`;
+    const txt = `Sector ${m.id}: ${fmt(m.q)} m³/h a ${fmt(m.h)} m · curva ${fmt(hc)} m (${sgn(d)} m)`;
     const g = s("g", { tabindex: 0, style: "cursor:pointer" });
-    g.append(s("circle", { cx: X(m.q), cy: Y(m.hf_e), r: 14, fill: "transparent" }),
-      s("circle", { cx: X(m.q), cy: Y(m.hf_e), r: 5.5, fill: `var(--${st === "ok" ? "ok" : st === "aviso" ? "warn" : "bad"})`, stroke: "var(--surface)", "stroke-width": 2 }),
-      s("text", { x: X(m.q) + 8, y: Y(m.hf_e) - 8, style: "fill:var(--ink);font-weight:600" }, "S" + m.id));
+    g.append(s("circle", { cx: X(m.q), cy: Y(m.h), r: 14, fill: "transparent" }),
+      s("circle", { cx: X(m.q), cy: Y(m.h), r: 5.5, fill: `var(--${st === "ok" ? "ok" : st === "aviso" ? "warn" : "bad"})`, stroke: "var(--surface)", "stroke-width": 2 }),
+      s("text", { x: X(m.q) + 8, y: Y(m.h) - 8, style: "fill:var(--ink);font-weight:600" }, "S" + m.id));
     const show = () => { tip.textContent = txt; };
     g.addEventListener("click", show); g.addEventListener("pointerenter", show); g.addEventListener("focus", show);
     svg.append(g);
@@ -1545,7 +1644,7 @@ function vCurva(main) {
   if (c.length < 2) card.append(h("div", { class: "al aviso" }, h("i", {}, "aviso"), faltaCurva(ve) + " También puedes sacar una foto de la hoja de catálogo y Claude leerá los puntos del rodete."));
   else {
     const meds = eq.sectores.map(x => ({ id: x.id, ...(ve.sectores[x.id] || {}) })).filter(m => m.q != null && m.hf_e != null);
-    const [svg, tip] = graficoCurva(eq, ve, c, meds);
+    const [svg, tip] = graficoCurva(c, meds.map(m => ({ id: m.id, q: m.q, h: m.hf_e, hc: curvaH(eq, m.q, ve) })), "la bomba");
     card.append(svg, h("div", { class: "legend" },
       h("span", {}, h("b", { style: "background:var(--accent);height:3px" }), "Curva" + (b0.rodete ? " rodete " + b0.rodete : "")),
       h("span", {}, h("b", { style: "background:var(--accent);opacity:.15" }), `Hasta ${BAJO_AVISO} m bajo la curva (aceptable; alerta sobre ${BAJO_ALERTA} m)`),
@@ -1556,6 +1655,16 @@ function vCurva(main) {
       h("tbody", {}, meds.map(m => { const hc = curvaH(eq, m.q, ve); return h("tr", {}, h("td", {}, m.id), h("td", {}, fmt(m.q)), h("td", {}, fmt(m.hf_e)), h("td", {}, fmt(hc)), h("td", {}, sgn(hc == null ? null : m.hf_e - hc))); })))));
   }
   main.append(card);
+  // una curva por bomba, con la altura medida de cada una
+  if (ve.bombas.length > 1) ve.bombas.forEach((b, i) => {
+    const cc = curvaCatalogo(b);
+    const bc = h("div", { class: "card" }, h("h2", {}, nomBomba(ve, i), h("small", {}, cc ? cc.fuente : "sin curva")));
+    if (!cc) { bc.append(h("div", { class: "al aviso" }, h("i", {}, "aviso"), "Completa marca, modelo y rodete en Caseta (se busca en el catálogo Vogt).")); main.append(bc); return; }
+    const pts = eq.sectores.map(x => { const m = ve.sectores[x.id] || {}, r = (bombasSector(ve, m) || []).find(r => r.i === i); return r && r.q != null ? { id: x.id, q: r.q, h: r.hm, hc: r.hc } : null; }).filter(Boolean);
+    const [svg, tip] = graficoCurva(cc.puntos, pts, nomBomba(ve, i));
+    bc.append(svg, tip, h("div", { class: "muted" }, "Altura de la bomba = su salida menos lo que le llega" + ((ve.disposicion || "serie") === "serie" ? " (la bomba anterior, la succión o los filtros)." : " (la succión).")));
+    main.append(bc);
+  });
   // cargar curva desde foto
   const cc = h("div", { class: "card" }, h("h2", {}, c.length ? "Reemplazar curva" : "Cargar curva", h("small", {}, "desde la hoja de catálogo")));
   const rod = h("input", { id: `e${eq.numero}-rodcurva`, type: "text", inputmode: "decimal", value: b0.rodete != null ? String(b0.rodete) : "" });
@@ -1708,7 +1817,7 @@ async function agregarFotosZip(zip, eq, ve, carpeta) {
   const usados = {}; let faltan = 0;
   for (const f of ve.fotos) {
     const blob = await blobFoto(f); if (!blob) { faltan++; continue; }
-    let base = eqTag(eq) + " " +(f.tipo === "placa_bomba" ? `bomba ${f.bomba + 1} placa bomba` : f.tipo === "placa_motor" ? `bomba ${f.bomba + 1} placa motor` : f.tipo === "curva" ? "curva catálogo" : f.bloque ? `bloque ${etqId(eq, f.bloque)}` : f.sector ? `sector ${f.sector}` : "general");
+    let base = eqTag(eq) + " " +(f.tipo === "placa_bomba" ? `bomba ${f.bomba + 1} placa bomba` : f.tipo === "placa_motor" ? `bomba ${f.bomba + 1} placa motor` : f.tipo === "curva" ? "curva catálogo" : f.filtro ? "filtro" : f.bloque ? `bloque ${etqId(eq, f.bloque)}` : f.sector ? `sector ${f.sector}` : "general");
     if (f.nota) base += " - " + limpio(f.nota);
     base = limpio(base); usados[base] = (usados[base] || 0) + 1;
     zip.file(`${carpeta}/${base}${usados[base] > 1 ? " (" + usados[base] + ")" : ""}.jpg`, blob);

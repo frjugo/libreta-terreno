@@ -1,5 +1,5 @@
 /* Libreta de Terreno sin señal: guarda la página y lo que usa para abrirla sin conexión. */
-const V = "libreta-b56b6cdae319";
+const V = "libreta-40907f7202cd";
 const CORE = ["./", "index.html", "manifest.webmanifest", "jszip.min.js", "curvas/vogt.json", "campos/index.json", "icon-180.png", "icon-512.png"];
 const EXT = ["https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Condensed:wght@600;700&display=swap", "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js", "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"];
 self.addEventListener("install", e => {
