@@ -422,7 +422,7 @@ function alertasEquipo(eq, ve) {
 }
 
 /* ---------------- estado y guardado ---------------- */
-const APP = { index: [], publicados: new Set(), campos: {}, vogt: null, campo: null, eqN: null, view: "caseta", vis: null, db: null, dl: null, assets: null, sample: null, imgOK: false, saveT: null, writing: false, pending: false, urls: {} };
+const APP = { index: [], publicados: new Set(), campos: {}, vogt: null, campo: null, eqN: null, view: "caseta", vis: null, db: null, dl: null, assets: null, sample: null, imgOK: false, saveT: null, writing: false, pending: false, urls: {}, blobs: {} };
 const B_CAMPOS = ["marca", "modelo", "rodete", "kw", "hp", "serie", "amp_nominal"];
 function bombaInicial(eq) { const b = eq.bomba || {}; const o = {}; for (const k of B_CAMPOS) o[k] = b[k] ?? null; return o; }
 function nuevaVisita(campo) {
@@ -501,19 +501,20 @@ async function agregarFoto(ve, meta) {
   const file = await elegirFoto(); if (!file) return null;
   const blob = await reducir(file);
   const f = { id: uid(), ts: Date.now(), nota: "", asset: null, ...meta };
-  await idb.put(f.id, blob);
+  APP.blobs[f.id] = blob; await idb.put(f.id, blob);
   APP.urls[f.id] = URL.createObjectURL(blob);
   ve.fotos.push(f); guardar(); subirFotos();
   return { f, blob };
 }
 async function blobFoto(f) {
+  if (APP.blobs[f.id]) return APP.blobs[f.id];
   const b = await idb.get(f.id); if (b) return b;
   if (f.asset && f.asset.url) { try { const r = await fetch(f.asset.url); if (r.ok) return await r.blob(); } catch {} }
   return null;
 }
 async function urlFoto(f) {
   if (APP.urls[f.id]) return APP.urls[f.id];
-  const b = await idb.get(f.id); if (b) return (APP.urls[f.id] = URL.createObjectURL(b));
+  const b = APP.blobs[f.id] || await idb.get(f.id); if (b) return (APP.urls[f.id] = URL.createObjectURL(b));
   return f.asset && f.asset.url && f.asset.url.startsWith("/_blob/") ? f.asset.url : null;
 }
 let subiendo = false;
@@ -522,7 +523,7 @@ async function subirFotos() {
   try {
     for (const ve of Object.values(APP.vis.equipos)) for (const f of ve.fotos || []) {
       if (f.asset) continue;
-      const b = await idb.get(f.id); if (!b) continue;
+      const b = APP.blobs[f.id] || await idb.get(f.id); if (!b) continue;
       try { const r = await APP.assets.upload(b); f.asset = { id: r.id, url: r.url }; guardar(); } catch { subiendo = false; return; }
     }
   } finally { subiendo = false; }
@@ -1128,11 +1129,12 @@ function preguntar(texto, si, no) {
 async function importarPaquete(p, zip) {
   const c = p.campo;
   if (!campoValido(c)) throw new Error("formato");
+  let nFotos = 0;
   if (zip) {
     for (const [ruta, ent] of Object.entries(zip.files)) {
       if (ent.dir) continue;
       let m = ruta.match(/^fotos\/(.+)\.jpg$/);
-      if (m) { if (!(await idb.get(m[1]))) await idb.put(m[1], new Blob([await ent.async("uint8array")], { type: "image/jpeg" })); continue; }
+      if (m) { const b = new Blob([await ent.async("uint8array")], { type: "image/jpeg" }); APP.blobs[m[1]] = b; nFotos++; await idb.put(m[1], b); continue; }
       m = ruta.match(/^planos\/(\d+)\.pdf$/);
       if (m && c.planos && c.planos[+m[1]] && !(await idb.get(c.planos[+m[1]].key))) await idb.put(c.planos[+m[1]].key, new Blob([await ent.async("uint8array")], { type: "application/pdf" }));
     }
@@ -1145,8 +1147,12 @@ async function importarPaquete(p, zip) {
     let actual = ls.get("libreta:" + c.id);
     if (APP.db) { try { const sn = await APP.db.doc("visitas/" + c.id).get(); if (sn.exists) { const d = sn.data(); if (!actual || (d.updatedAt || 0) > (actual.updatedAt || 0)) actual = JSON.parse(JSON.stringify(d)); } } catch {} }
     const nueva = p.visita;
+    // las fotos ya subidas conservan su lugar en la cuenta
+    const subidas = {}; for (const e of Object.values((actual || {}).equipos || {})) for (const f of e.fotos || []) if (f.asset) subidas[f.id] = f.asset;
+    for (const e of Object.values(nueva.equipos || {})) for (const f of e.fotos || []) if (!f.asset && subidas[f.id]) f.asset = subidas[f.id];
+    const sinAssets = v => JSON.stringify(v && v.equipos, (k, x) => k === "asset" ? undefined : x);
     let usar = true;
-    if (tieneDatos(actual) && (actual.updatedAt || 0) > (nueva.updatedAt || 0)) {
+    if (tieneDatos(actual) && (actual.updatedAt || 0) > (nueva.updatedAt || 0) && sinAssets(actual) !== sinAssets(nueva)) {
       const cuando = t => t ? new Date(t).toLocaleString("es-CL", { dateStyle: "short", timeStyle: "short" }) : "–";
       usar = await preguntar(`Esta libreta tiene mediciones de ${c.cliente} más nuevas (${cuando(actual.updatedAt)}) que las del archivo (${cuando(nueva.updatedAt)}). ¿Reemplazarlas por las del archivo?` +
         (APP.db ? " Las de ahora quedan guardadas en el archivo de visitas de tu cuenta." : ""), "Sí, usar las del archivo", "No, dejar las de ahora");
@@ -1161,10 +1167,22 @@ async function importarPaquete(p, zip) {
     }
     await abrirCampo(c.id);
     if (usar) { guardar(); if (PWA) { ls.set("libreta:exportado:" + c.id, APP.vis.updatedAt); setSync("ok", "En el teléfono"); } }
+    avisoFotos(nFotos);
     return usar;
   }
   await abrirCampo(c.id);
   return true;
+}
+
+/* después de cargar un paquete: cuántas fotos trajo y cuáles faltan */
+function avisoFotos(nFotos) {
+  const fotos = Object.values(APP.vis.equipos).flatMap(e => e.fotos || []);
+  const faltan = fotos.filter(f => !f.asset && !APP.blobs[f.id]).length;
+  const box = h("div", { class: "alerts", style: "margin-top:12px" });
+  if (faltan) pintarAlertas(box, [A("alerta", `${faltan} de ${fotos.length} fotos no vienen en el archivo. Exporta de nuevo desde la libreta sin señal (Planilla → «Exportar para subir») y vuelve a cargarlo.`)]);
+  else if (nFotos) pintarAlertas(box, [A("ok", APP.assets ? `${nFotos} fotos cargadas del archivo; se están subiendo a tu cuenta (Fotos: «En tu cuenta»).` : `${nFotos} fotos cargadas del archivo.`)]);
+  else return;
+  $("#main").prepend(box);
 }
 
 /* ---------------- carga de campos ---------------- */
@@ -1309,10 +1327,24 @@ function tarjetaBomba(eq, ve, i, main) {
   };
   const rehacer = () => { const nuevo = tarjetaBomba(eq, ve, i, main); card.replaceWith(nuevo); };
   const tras = tipo => ({ blob }) => { fotos.repintar(); pintarEstado(); refreshBadges(); leerPlaca(tipo, blob, b, lectura, rehacer); };
+  /* leer una placa ya fotografiada (fotos sacadas sin señal o traídas en un paquete) */
+  const leerGuardada = tipo => {
+    const f = [...ve.fotos].reverse().find(x => x.tipo === tipo && x.bomba === i);
+    if (!f || !APP.sample) return null;
+    const bt = h("button", { class: "btn sm sec", type: "button" }, tipo === "placa_bomba" ? "Leer placa bomba con Claude" : "Leer placa motor con Claude");
+    bt.onclick = async () => {
+      bt.disabled = true;
+      const blob = await blobFoto(f);
+      if (blob) await leerPlaca(tipo, blob, b, lectura, rehacer);
+      else lectura.replaceChildren(h("div", { class: "al aviso" }, h("i", {}, "aviso"), "La foto no está en este teléfono ni en tu cuenta: carga de nuevo el paquete o saca otra."));
+      bt.disabled = false;
+    };
+    return bt;
+  };
   const quitar = i > 0 ? h("button", { class: "btn sm danger", type: "button", onclick: () => { ve.bombas.splice(i, 1); ve.fotos = ve.fotos.filter(f => f.bomba !== i).map(f => f.bomba > i ? { ...f, bomba: f.bomba - 1 } : f); guardar(); render(); } }, "Quitar bomba") : null;
   card.append(h("h2", {}, "Bomba " + (i + 1), h("small", {}, [b.marca, b.modelo, b.rodete ? `rodete ${b.rodete}` : null].filter(Boolean).join(" · "))), estado,
     h("div", { class: "row" }, botonFoto("Foto placa bomba", ve, { tipo: "placa_bomba", bomba: i }, tras("placa_bomba")), botonFoto("Foto placa motor", ve, { tipo: "placa_motor", bomba: i }, tras("placa_motor")), quitar),
-    lectura, fotos,
+    h("div", { class: "row" }, leerGuardada("placa_bomba"), leerGuardada("placa_motor")), lectura, fotos,
     h("div", { class: "grid g4" },
       campoTxt(`e${N}-b${i}-marca`, "Marca", b.marca, set("marca")), campoTxt(`e${N}-b${i}-modelo`, "Modelo", b.modelo, set("modelo")),
       campoNum(`e${N}-b${i}-rodete`, "Rodete (mm)", b.rodete, set("rodete")), campoNum(`e${N}-b${i}-kw`, "Potencia (kW)", b.kw, set("kw")),
