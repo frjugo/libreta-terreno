@@ -579,15 +579,25 @@ async function agregarFoto(ve, meta) {
   ve.fotos.push(f); guardar(); subirFotos();
   return { f, blob };
 }
-async function blobFoto(f) {
+/* Una foto guardada en IndexedDB puede volver como Blob sin datos (en la app de Claude del iPhone,
+   leerla da "The object can not be found here"): se lee entera aquí y, si falla, se usa la de la cuenta. */
+async function leerBlob(b, tipo) {
+  if (!b) return null;
+  try { return new Blob([await b.arrayBuffer()], { type: b.type || tipo || "image/jpeg" }); } catch { return null; }
+}
+async function fotoLocal(f) {
   if (APP.blobs[f.id]) return APP.blobs[f.id];
-  const b = await idb.get(f.id); if (b) return b;
-  if (f.asset && f.asset.url) { try { const r = await fetch(f.asset.url); if (r.ok) return await r.blob(); } catch {} }
+  const b = await leerBlob(await idb.get(f.id));
+  return b ? (APP.blobs[f.id] = b) : null;
+}
+async function blobFoto(f) {
+  const b = await fotoLocal(f); if (b) return b;
+  if (f.asset && f.asset.url) { try { const r = await fetch(f.asset.url); if (r.ok) return (APP.blobs[f.id] = await r.blob()); } catch {} }
   return null;
 }
 async function urlFoto(f) {
   if (APP.urls[f.id]) return APP.urls[f.id];
-  const b = APP.blobs[f.id] || await idb.get(f.id); if (b) return (APP.urls[f.id] = URL.createObjectURL(b));
+  const b = await fotoLocal(f); if (b) return (APP.urls[f.id] = URL.createObjectURL(b));
   return f.asset && f.asset.url && f.asset.url.startsWith("/_blob/") ? f.asset.url : null;
 }
 let subiendo = false;
@@ -596,7 +606,7 @@ async function subirFotos() {
   try {
     for (const ve of Object.values(APP.vis.equipos)) for (const f of ve.fotos || []) {
       if (f.asset) continue;
-      const b = APP.blobs[f.id] || await idb.get(f.id); if (!b) continue;
+      const b = await fotoLocal(f); if (!b) continue;
       try { const r = await APP.assets.upload(b); f.asset = { id: r.id, url: r.url }; guardar(); } catch { subiendo = false; return; }
     }
   } finally { subiendo = false; }
@@ -1048,15 +1058,15 @@ async function subirPlanos(c) {
     let cambio = false;
     for (const p of c.planos) {
       if (p.asset) continue;
-      const b = await idb.get(p.key); if (!b) continue;
+      const b = await leerBlob(await idb.get(p.key), "application/pdf"); if (!b) continue;
       try { const r = await APP.assets.upload(b); p.asset = { id: r.id, url: r.url }; cambio = true; } catch { break; }
     }
     if (cambio) await guardarCampo(c);
   } finally { subiendoPlanos = false; }
 }
 async function blobPlano(p) {
-  const b = await idb.get(p.key); if (b) return b;
-  if (p.asset && p.asset.url) { const r = await fetch(p.asset.url); if (r.ok) { const bl = await r.blob(); idb.put(p.key, bl); return bl; } }
+  const b = await leerBlob(await idb.get(p.key), "application/pdf"); if (b) return b;
+  if (p.asset && p.asset.url) { try { const r = await fetch(p.asset.url); if (r.ok) { const bl = await r.blob(); idb.put(p.key, bl); return bl; } } catch {} }
   return null;
 }
 async function pintarPlano(box, p, zoom) {
